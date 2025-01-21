@@ -55,8 +55,27 @@ services:
       - n8n_data:/home/node/.n8n
       - /home/n8nfile:/files
 
+  tomcat:
+    image: tomcat:9-jre8
+    restart: always
+    ports:
+      - "8080:8080"
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.tomcat.rule=Host(`${SUBDOMAIN_TOMCAT}.${DOMAIN_NAME}`)
+      - traefik.http.routers.tomcat.entrypoints=web,websecure
+      - traefik.http.routers.tomcat.tls=true
+      - traefik.http.routers.tomcat.tls.certresolver=mytlschallenge
+    environment:
+      - TZ=${GENERIC_TIMEZONE}
+      - JAVA_OPTS=-Xmx512m -Xms256m
+    volumes:
+      - /home/tomcat/webapps:/usr/local/tomcat/webapps
+      - /home/tomcat/conf:/usr/local/tomcat/conf
+
 volumes:
   traefik_data:
     external: true
   n8n_data:
     external: true
+
