@@ -50,32 +50,143 @@ services:
       - NODE_ENV=production
       - WEBHOOK_URL=https://${SUBDOMAIN}.${DOMAIN_NAME}/
       - GENERIC_TIMEZONE=${GENERIC_TIMEZONE}
-      - N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true
     volumes:
       - n8n_data:/home/node/.n8n
-      - /home/n8nfile:/files
+      - /home/filestore/files:/files
 
-  tomcat:
-    image: tomcat:9-jre8
+  mariadb:
+    image: mariadb:10.11
+    container_name: mariadb
     restart: always
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASS}
+      MARIADB_DATABASE: ${DB_FIRST_DATABASE}
+      MARIADB_USER: ${DB_ADMIN_USER}
+      MARIADB_PASSWORD: ${DB_ADMIN_PASS}
     ports:
-      - "8080:8080"
+      - "3306:3306"
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - /home/mariadb/init-scripts:/docker-entrypoint-initdb.d/
+
+  configurator:
+    image: frappe/erpnext-worker:latest
+    command:
+      - configure.py
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: "3306"
+      REDIS_CACHE: redis-cache:6379/0
+      REDIS_QUEUE: redis-queue:6379/1
+      REDIS_SOCKETIO: redis-socketio:6379/2
+      SOCKETIO_PORT: "9000"
+    volumes:
+      - erpnext_sites:/home/frappe/frappe-bench/sites
+
+
+  erpnext:
+    image: frappe/erpnext-nginx:latest
+    restart: always
+    depends_on:
+      - backend
+    environment:
+      BACKEND: backend:8000
+      FRAPPE_SITE_NAME_HEADER: frontend
+      SOCKETIO: socketio:9000
+      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+    ports:
+      - "9001:8080"    
     labels:
       - traefik.enable=true
-      - traefik.http.routers.tomcat.rule=Host(`${SUBDOMAIN_TOMCAT}.${DOMAIN_NAME}`)
-      - traefik.http.routers.tomcat.entrypoints=web,websecure
-      - traefik.http.routers.tomcat.tls=true
-      - traefik.http.routers.tomcat.tls.certresolver=mytlschallenge
-    environment:
-      - TZ=${GENERIC_TIMEZONE}
-      - JAVA_OPTS=-Xmx512m -Xms256m
+      - traefik.http.routers.erpnext.rule=Host(`${SUBDOMAIN_TOMCAT}.${DOMAIN_NAME}`)
+      - traefik.http.routers.erpnext.entrypoints=web,websecure
+      - traefik.http.routers.erpnext.tls=true
+      - traefik.http.routers.erpnext.tls.certresolver=mytlschallenge
     volumes:
-      - /home/tomcat/webapps:/usr/local/tomcat/webapps
-      - /home/tomcat/conf:/usr/local/tomcat/conf
+      - erpnext_sites:/home/frappe/frappe-bench/sites
 
+  backend:
+    image: frappe/erpnext-worker:latest
+    restart: always
+    depends_on:
+      - mariadb
+      - redis-cache
+      - redis-queue
+      - redis-socketio
+    volumes:
+      - erpnext_sites:/home/frappe/frappe-bench/sites
+
+  redis-cache:
+    image: redis:alpine
+    restart: always
+
+  redis-queue:
+    image: redis:alpine
+    restart: always
+
+  redis-socketio:
+    image: redis:alpine
+    restart: always
+
+  socketio:
+    image: frappe/frappe-socketio:latest
+    restart: always
+    depends_on:
+      - redis-socketio
+    volumes:
+      - erpnext_sites:/home/frappe/frappe-bench/sites
+
+  scheduler:
+    image: frappe/erpnext-worker:latest
+    command:
+      - bench
+      - schedule
+    restart: always
+    depends_on:
+      - redis-queue
+    volumes:
+      - erpnext_sites:/home/frappe/frappe-bench/sites
+  site-creator:
+    image: frappe/erpnext-worker:latest
+    deploy:
+      restart_policy:
+        condition: on-failure
+    volumes:
+      - erpnext_sites:/home/frappe/frappe-bench/sites
+      - erpnext_assets:/home/frappe/frappe-bench/sites
+    entrypoint:
+      - bash
+      - -c
+    command:
+      - >
+        wait-for-it -t 20 mariadb:3306;
+        wait-for-it -t 20 redis-cache:6379;
+        export start=`date +%s`;
+        until [[ -n `grep -hs ^ common_site_config.json | jq -r ".db_host // empty"` ]] && \
+          [[ -n `grep -hs ^ common_site_config.json | jq -r ".redis_cache // empty"` ]] && \
+          [[ -n `grep -hs ^ common_site_config.json | jq -r ".redis_queue // empty"` ]];
+        do
+          echo "Waiting for common_site_config.json to be created";
+          sleep 5;
+          if (( `date +%s`-start > 20 )); then
+            echo "could not find common_site_config.json with required keys";
+            exit 1
+          fi
+        done;
+        echo "common_site_config.json found";
+        bench new-site frontend --admin-password=admin --db-root-password=${DB_ROOT_PASS} --install-app erpnext;
+    depends_on:
+      - mariadb
+      - redis-cache
+      - redis-queue
+      - redis-socketio
 volumes:
   traefik_data:
     external: true
   n8n_data:
     external: true
-
+  mariadb_data:
+  erpnext_sites:
+  erpnext_assets:
